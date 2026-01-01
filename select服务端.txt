@@ -1,0 +1,90 @@
+#include <stdio.h>
+#include <unistd.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+int main() {                           
+    unsigned short port = 8000;   
+    /* 创建TCP套接字 */
+    int sockfd = socket(AF_INET, SOCK_STREAM, 0);   
+    /* 设置套接字选项，避免地址重用问题 */
+    int opt = 1;
+    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in my_addr;
+    /* 组织本地信息 */
+    bzero(&my_addr, sizeof(my_addr));
+    my_addr.sin_family = AF_INET;
+    my_addr.sin_port = htons(port);
+    my_addr.sin_addr.s_addr = htonl(INADDR_ANY);  
+
+    /* 绑定信息 */
+    bind(sockfd, (struct sockaddr*)&my_addr, sizeof(my_addr));  
+    listen(sockfd, 10);   
+
+    printf("listen port %d\n", port);
+
+    /* 初始化数据结构 */
+    int maxfd;
+    maxfd = sockfd;    // 初始最大文件描述符是监听套接字  
+
+    fd_set rset, allset;
+    FD_ZERO(&allset);
+    FD_SET(sockfd, &allset);  // 将监听套接字加入监控集合
+
+    /* 主循环 */
+    while(1) {   
+        rset = allset;  // 每次循环重新设置select监控集合
+        int nready = select(maxfd + 1, &rset, NULL, NULL, NULL);        
+      
+	if(nready > 0){
+        	/* 检查是否有新的客户端连接 */
+        	char client_ip[INET_ADDRSTRLEN];
+        	if(FD_ISSET(sockfd, &rset)) {
+        		    struct sockaddr_in clie_addr;            	          
+            		socklen_t clie_addr_len = sizeof(clie_addr);
+            		int connfd = accept(sockfd, (struct sockaddr *)&clie_addr, &clie_addr_len); 
+            		// 获取客户端信息     
+            		inet_ntop(AF_INET, &clie_addr.sin_addr, client_ip, sizeof(client_ip));            		          
+            		printf("New connection from %s:%d connfd is [%d]\n",client_ip,ntohs(clie_addr.sin_port),connfd);         
+         
+                	/* 将新连接加入监控集合 */
+                	FD_SET(connfd, &allset);
+                
+                	/* 更新maxfd和maxi */
+                	if(connfd > maxfd)
+                    		maxfd = connfd;                                                  
+            	}            
+        
+
+        	/* 检查所有客户端连接是否有数据可读 */
+        	int i;
+        	char buf[512]; 
+        	for(i = sockfd+1; i <= maxfd; i++) {                        
+            		if(FD_ISSET(i, &rset)) {
+                		memset(buf, 0, sizeof(buf));               
+                		ssize_t n;              //recv()、send()专用类型
+                		n = recv(i, buf, sizeof(buf) - 1, 0);  // 留一个位置给\0
+                
+                		if(n == 0) {
+                    			/* 客户端关闭连接 */
+                    			printf("Client %d closed connection\n", i);
+                    			close(i);
+                    			FD_CLR(i, &allset);
+                    
+                		} else if(n > 0) {
+                   			/* 收到客户端数据 */
+                   			buf[n] = '\0';  // 确保字符串正确结束                   
+                    			printf("Received from client %d: %s\n", i, buf);                  
+                    			// 回声服务：将收到的数据原样发回
+                    			send(i, buf, n, 0);
+                		}                
+            		}
+          	}
+        }
+    }
+    
+    close(sockfd);
+    return 0;
+}

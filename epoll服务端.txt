@@ -1,0 +1,142 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <string.h>
+#include <arpa/inet.h> 
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <sys/epoll.h>
+#include <fcntl.h>
+#include <errno.h>
+
+// 设置文件描述符为非阻塞模式
+int set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);//获取当前文件描述符标志
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);//  设置非阻塞标志
+}
+
+int main() {
+    unsigned short port = 8000;
+ 
+    // 创建监听socket
+    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+
+    // 设置端口复用，避免"Address already in use"错误
+    int opt = 1;
+    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    // 设置监听socket为非阻塞模式
+    set_nonblocking(sockfd);
+    
+    // 配置服务器地址
+    struct sockaddr_in serveraddr;
+    memset(&serveraddr, 0, sizeof(serveraddr));
+    serveraddr.sin_family = AF_INET;
+    serveraddr.sin_port = htons(port);
+    serveraddr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    // 绑定地址
+    bind(sockfd, (struct sockaddr *)&serveraddr, sizeof(serveraddr)); 
+    
+
+    // 开始监听
+    listen(sockfd, 20);
+   
+
+    printf("listen port %d\n", port);
+    
+    
+    // 创建epoll实例
+    int epfd = epoll_create(1024);
+    struct epoll_event ev, events[1024];
+    // 注册监听socket到epoll，使用边缘触发模式
+    ev.events = EPOLLIN | EPOLLET;  // 监听可读事件，边缘触发
+    ev.data.fd = sockfd;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, sockfd, &ev);
+
+    // 主事件循环
+    while (1) {
+        // 等待事件发生，无限等待
+        int nfds = epoll_wait(epfd, events, 1024, -1);
+
+        // 处理所有就绪的事件
+        for (int i = 0; i < nfds; i++) {
+            // 处理新连接
+            char client_ip[INET_ADDRSTRLEN];
+            if (events[i].data.fd == sockfd) {
+                // 接受所有待处理的连接
+                while (1) {
+                    struct sockaddr_in clie_addr;
+                    socklen_t clie_addr_len = sizeof(clie_addr);
+                    int connfd = accept(sockfd, (struct sockaddr *)&clie_addr, &clie_addr_len);
+                    
+                    if (connfd == -1) {
+                        // 检查是否为EAGAIN错误
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            break;  // 没有更多连接了
+                        } else {
+                            perror("accept");
+                            break;
+                        }
+                    }
+                                                                              
+                     // 获取客户端信息                  
+                    inet_ntop(AF_INET, &clie_addr.sin_addr, client_ip, sizeof(client_ip));
+                    printf("New connection from %s:%d connfd is [%d]\n", client_ip, ntohs(clie_addr.sin_port),connfd);  // 修正：使用 sin_port
+                    
+                    // 设置连接socket为非阻塞模式
+                    set_nonblocking(connfd);
+                    
+                    // 注册连接socket到epoll，监听可读和边缘触发事件
+                    ev.events = EPOLLIN | EPOLLET;  
+                    ev.data.fd = connfd;
+                    epoll_ctl(epfd, EPOLL_CTL_ADD, connfd, &ev);
+                }
+            } 
+            // 处理客户端数据
+            else {
+                int connfd = events[i].data.fd;
+                                                              
+                char buffer[1024];
+                // 处理可读事件
+                if (events[i].events & EPOLLIN) {
+                    // ET模式需要一次性读取所有数据
+                    while (1) {
+                        memset(buffer, 0, 1024);
+                        ssize_t n = recv(connfd, buffer, sizeof(buffer) - 1, 0);
+                        
+                        if (n > 0) {
+                            buffer[n] = '\0';  // 确保字符串正确终止
+                            printf("Received from client %d: %s\n", connfd, buffer);                            
+                            // 回声服务：原样返回数据
+                            send(connfd, buffer, n, 0);
+                        } 
+                        else if (n == 0) {
+                            // 客户端正常关闭连接
+                            printf("Client %d closed connection\n", connfd);
+                            epoll_ctl(epfd, EPOLL_CTL_DEL, connfd, NULL);
+                            close(connfd);
+                            break;
+                        } 
+                        else {
+                            // 检查是否为EAGAIN错误
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                break;  // 数据已读取完毕
+                            } else {
+                                perror("recv");
+                                epoll_ctl(epfd, EPOLL_CTL_DEL, connfd, NULL);
+                                close(connfd);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    // 清理资源
+    close(sockfd);
+    close(epfd);
+    return 0;
+}
